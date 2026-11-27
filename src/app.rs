@@ -6,7 +6,7 @@ use crate::details::render_details;
 use crate::executor::{ActionResult, render_report};
 use crate::inventory::{AppGroup, Inventory, ProcessEntry, group_by_app};
 use crate::model::ProcessDetails;
-use crate::plan::{Plan, PlannedAction, ProcessAction, ProtectedHit, render_plan};
+use crate::plan::{Plan, PlannedAction, ProcessAction, ProtectedHit};
 use crate::protect::Protection;
 use crate::rules::build_plan;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -73,6 +73,29 @@ pub struct Row {
     pub selected: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReviewScroll {
+    pub offset: u16,
+    pub maximum: u16,
+    pub page: u16,
+    pub too_small: bool,
+}
+
+impl ReviewScroll {
+    fn navigate(&mut self, key: KeyCode) -> bool {
+        self.offset = match key {
+            KeyCode::Up => self.offset.saturating_sub(1),
+            KeyCode::Down => self.offset.saturating_add(1).min(self.maximum),
+            KeyCode::PageUp => self.offset.saturating_sub(self.page),
+            KeyCode::PageDown => self.offset.saturating_add(self.page).min(self.maximum),
+            KeyCode::Home => 0,
+            KeyCode::End => self.maximum,
+            _ => return false,
+        };
+        true
+    }
+}
+
 pub struct App {
     pub inventory: Inventory,
     pub config: Option<Config>,
@@ -84,6 +107,7 @@ pub struct App {
     pub view: View,
     pub filter: String,
     pub mode: Mode,
+    pub review: ReviewScroll,
     /// Selected processes: PID -> start time (so a recycled PID is never kept selected).
     pub selected: HashMap<u32, u64>,
     pub cursor: usize,
@@ -152,6 +176,7 @@ impl App {
             view: View::Processes,
             filter: String::new(),
             mode: Mode::Normal,
+            review: ReviewScroll::default(),
             selected: HashMap::new(),
             cursor: 0,
             status: None,
@@ -286,11 +311,17 @@ impl App {
     }
 
     pub fn handle_key(&mut self, event: KeyEvent) -> Effect {
-        match self.mode.clone() {
+        match &self.mode {
             Mode::Normal => self.key_normal(event),
             Mode::Filter => self.key_filter(event),
-            Mode::Confirm(plan) => self.key_confirm(event, plan),
-            Mode::Profiles { cursor } => self.key_profiles(event, cursor),
+            Mode::Confirm(_) | Mode::Results(_) if self.review.navigate(event.code) => Effect::None,
+            Mode::Help | Mode::Details(_)
+                if self.review.maximum > 0 && self.review.navigate(event.code) =>
+            {
+                Effect::None
+            }
+            Mode::Confirm(_) => self.key_confirm(event),
+            Mode::Profiles { cursor } => self.key_profiles(event, *cursor),
             Mode::Help | Mode::Results(_) | Mode::Details(_) => {
                 self.mode = Mode::Normal;
                 Effect::None
@@ -336,7 +367,10 @@ impl App {
             KeyCode::Char('r') => return Effect::RefreshNow,
             KeyCode::Char('k') => self.start_kill(),
             KeyCode::Char('p') => self.start_profiles(),
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => {
+                self.review = ReviewScroll::default();
+                self.mode = Mode::Help;
+            }
             _ => {}
         }
         Effect::None
@@ -359,17 +393,19 @@ impl App {
         Effect::None
     }
 
-    fn key_confirm(&mut self, event: KeyEvent, plan: Plan) -> Effect {
-        self.mode = Mode::Normal;
-        match event.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') if !plan.actions.is_empty() => {
-                Effect::Execute(plan)
-            }
-            _ => {
-                self.status = Some("Cancelled: nothing was changed.".to_string());
-                Effect::None
-            }
+    fn key_confirm(&mut self, event: KeyEvent) -> Effect {
+        let confirm = matches!(event.code, KeyCode::Char('y' | 'Y'));
+        if confirm && self.review.too_small {
+            return Effect::None;
         }
+        let Mode::Confirm(plan) = std::mem::replace(&mut self.mode, Mode::Normal) else {
+            unreachable!()
+        };
+        if confirm && !plan.actions.is_empty() {
+            return Effect::Execute(plan);
+        }
+        self.status = Some("Cancelled: nothing was changed.".into());
+        Effect::None
     }
 
     fn key_profiles(&mut self, event: KeyEvent, cursor: usize) -> Effect {
@@ -405,6 +441,7 @@ impl App {
         if plan.actions.is_empty() && plan.protected.is_empty() {
             self.status = Some(format!("Nothing to do for {what}."));
         } else {
+            self.review = ReviewScroll::default();
             self.mode = Mode::Confirm(plan);
         }
     }
@@ -459,6 +496,7 @@ impl App {
             &self.inventory.gpus,
             self.now_unix,
         );
+        self.review = ReviewScroll::default();
         self.mode = Mode::Details(text);
     }
 
@@ -526,20 +564,8 @@ impl App {
     /// Shows the outcome of an executed plan and clears the selection.
     pub fn apply_results(&mut self, results: &[ActionResult], expected: u64, freed: Option<u64>) {
         self.selected.clear();
+        self.review = ReviewScroll::default();
         self.mode = Mode::Results(render_report(results, expected, freed));
-    }
-
-    /// The confirmation popup text for a pending plan.
-    pub fn confirm_text(plan: &Plan) -> String {
-        let mut text = render_plan(plan);
-        if !plan.actions.is_empty() {
-            text.push_str(
-                "\nTerminate these processes? Press y to confirm, any other key cancels.",
-            );
-        } else {
-            text.push_str("\nNothing can be terminated. Press any key.");
-        }
-        text
     }
 }
 
@@ -983,14 +1009,5 @@ beta = ["llama"]
         assert!(matches!(app.mode, Mode::Results(_)));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.mode, Mode::Normal);
-    }
-
-    #[test]
-    fn the_confirmation_text_distinguishes_executable_and_refused_plans() {
-        let app = one_gpu_app();
-        let ok = plan_from_pids(&app.inventory, &[10], &app.protection);
-        assert!(App::confirm_text(&ok).contains("Press y to confirm"));
-        let refused = plan_from_pids(&app.inventory, &[500], &app.protection);
-        assert!(App::confirm_text(&refused).contains("Nothing can be terminated"));
     }
 }

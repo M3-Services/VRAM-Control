@@ -1,29 +1,31 @@
-//! Rendering of the TUI with ratatui. Reads the [`App`] state and draws; never changes it.
+//! Rendering of the TUI with ratatui. Popup scroll bounds follow the current viewport.
 
-use crate::app::{App, GpuTab, Mode, View, format_age};
+use crate::app::{App, GpuTab, Mode, ReviewScroll, View, format_age};
+use crate::plan::render_plan;
 use crate::units::format_bytes;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, TableState,
-    Tabs, Wrap,
+    Block, BorderType, Borders, Clear, Gauge, Padding, Paragraph, Row, Table, TableState, Tabs,
+    Wrap,
 };
 
 const HELP: &str = "\
-Up/Down, PageUp/PageDown, Home/End   move
-Enter                                details of the process (full path, command line, parent, user...)
-Space                                select / unselect the process
-a                                    select / unselect everything visible
-k                                    terminate the selection (or the process under the cursor)
-p                                    apply a profile from the configuration
-/                                    filter (name, command line or PID); Enter keeps it, Esc clears it
-g                                    switch between processes and applications
-Tab / Shift+Tab                      next / previous GPU (several GPUs only)
-r                                    refresh now
-?                                    this help
-q or Esc                             quit
+↑↓, PgUp/PgDn   move by row or page
+Home / End      first / last row
+Enter           process details (path, command line, parent, user...)
+Space           select / unselect the process
+a               select / unselect everything visible
+k               terminate the selection (or the process under the cursor)
+p               apply a profile from the configuration
+/               filter by name, command line or PID (Enter keeps it, Esc clears it)
+g               switch between processes and applications
+Tab / Shift+Tab next / previous GPU (several GPUs only)
+r               refresh now
+?               this help
+q or Esc        quit
 
 Nothing is terminated without a confirmation. Protected processes are always refused.";
 
@@ -37,45 +39,7 @@ fn usage_color(ratio: f64) -> Color {
     }
 }
 
-fn centered(area: Rect, percent_x: u16, height: u16) -> Rect {
-    let height = height.min(area.height);
-    let width = area.width * percent_x / 100;
-    Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    }
-}
-
-/// Number of screen lines `text` needs once wrapped to `width` columns.
-fn wrapped_height(text: &str, width: u16) -> u16 {
-    let width = usize::from(width.max(1));
-    let lines: usize = text
-        .lines()
-        .map(|line| line.chars().count().max(1).div_ceil(width))
-        .sum();
-    u16::try_from(lines).unwrap_or(u16::MAX)
-}
-
-fn popup(frame: &mut Frame, title: &str, text: &str) {
-    // 80% of the width, minus the two border columns, is what the text can use.
-    let inner_width = (frame.area().width * 80 / 100).saturating_sub(2);
-    let lines = wrapped_height(text, inner_width).saturating_add(2);
-    let area = centered(frame.area(), 80, lines);
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" {title} "));
-    frame.render_widget(
-        Paragraph::new(text.to_string())
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
-    );
-}
-
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let gpu_lines = app.inventory.gpus.len() as u16;
     let tab_line = u16::from(app.is_multi_gpu());
     let [gpus_area, tabs_area, table_area, footer_area] = Layout::vertical([
@@ -97,13 +61,110 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_footer(frame, app, footer_area);
 
     match &app.mode {
-        Mode::Confirm(plan) => popup(frame, "Confirm", &App::confirm_text(plan)),
-        Mode::Help => popup(frame, "Help", HELP),
-        Mode::Results(report) => popup(frame, "Result (press any key)", report),
-        Mode::Details(text) => popup(frame, "Process details (press any key)", text),
+        Mode::Confirm(plan) => draw_review(
+            frame,
+            ReviewDialog::Confirm(plan.actions.len()),
+            &render_plan(plan),
+            &mut app.review,
+        ),
+        Mode::Help => draw_review(frame, ReviewDialog::Info("Help"), HELP, &mut app.review),
+        Mode::Results(report) => {
+            draw_review(frame, ReviewDialog::Info("Result"), report, &mut app.review)
+        }
+        Mode::Details(text) => draw_review(
+            frame,
+            ReviewDialog::Info("Process details"),
+            text,
+            &mut app.review,
+        ),
         Mode::Profiles { cursor } => draw_profiles(frame, app, *cursor),
         Mode::Normal | Mode::Filter => {}
     }
+}
+
+enum ReviewDialog {
+    Confirm(usize),
+    Info(&'static str),
+}
+
+fn draw_review(frame: &mut Frame, dialog: ReviewDialog, text: &str, scroll: &mut ReviewScroll) {
+    let body = Paragraph::new(text).wrap(Wrap { trim: false });
+    let (title, keys) = match dialog {
+        ReviewDialog::Confirm(count) => {
+            let title = format!(
+                "Confirm | {count} {}",
+                if count == 1 { "target" } else { "targets" }
+            );
+            let keys = if count == 0 {
+                "Esc close"
+            } else {
+                "y confirm  Esc cancel"
+            };
+            (title, keys)
+        }
+        ReviewDialog::Info(title) => (title.into(), "Esc close"),
+    };
+    let Some((list, commands, lines)) = draw_modal(frame, &title, &body, keys.len()) else {
+        scroll.too_small = true;
+        return;
+    };
+    scroll.too_small = false;
+    let width = list.width;
+    scroll.page = list.height;
+    scroll.maximum = lines.saturating_sub(list.height);
+    scroll.offset = scroll.offset.min(scroll.maximum);
+    frame.render_widget(body.scroll((scroll.offset, 0)), list);
+    let hint = ["  Up/Down PgUp/PgDn Home/End scroll", "  ↑↓ scroll"]
+        .into_iter()
+        .find(|hint| scroll.maximum > 0 && keys.len() + hint.chars().count() <= usize::from(width))
+        .unwrap_or("");
+    frame.render_widget(Paragraph::new(format!("{keys}{hint}")).bold(), commands);
+}
+
+/// Draws the common frame and reserves a fixed command row below the wrapped body.
+fn draw_modal(
+    frame: &mut Frame,
+    title: &str,
+    body: &Paragraph<'_>,
+    min_command_width: usize,
+) -> Option<(Rect, Rect, u16)> {
+    let screen = frame.area();
+    // Keep a strip of the inventory visible. Give the space back to the text on tiny terminals.
+    let margin = if screen.width >= 40 { 2 } else { 0 };
+    let padding = u16::from(screen.width >= 40);
+    let width = (body.line_width().clamp(48, 84) as u16 + 2 + 2 * padding)
+        .min(screen.width.saturating_sub(2 * margin));
+    let height = screen
+        .height
+        .saturating_sub(if screen.height >= 10 { 2 } else { 0 });
+    let surface = Style::default()
+        .bg(Color::Rgb(31, 40, 53))
+        .fg(Color::Rgb(233, 238, 244));
+    let block = Block::bordered()
+        .title(format!(" {title} "))
+        .border_type(BorderType::Rounded)
+        .padding(Padding::horizontal(padding))
+        .style(surface)
+        .border_style(Style::default().fg(Color::Rgb(141, 170, 199)));
+    let inner_width = width.saturating_sub(2 + 2 * padding);
+    let lines = u16::try_from(body.line_count(inner_width.max(1))).unwrap_or(u16::MAX);
+    let popup = screen.centered(
+        Constraint::Length(width),
+        Constraint::Length(height.min(lines.saturating_add(3))),
+    );
+    frame.render_widget(Clear, popup);
+    let inner = block.inner(popup);
+    if inner.height < 2 || usize::from(inner.width) < min_command_width.max(title.len() + 2) {
+        let message = Paragraph::new("Resize terminal or press Esc")
+            .style(surface)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(message, popup);
+        return None;
+    }
+    frame.render_widget(block, popup);
+    let [list, commands] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    Some((list, commands, lines))
 }
 
 fn draw_gpus(frame: &mut Frame, app: &App, area: Rect) {
@@ -268,22 +329,51 @@ fn draw_apps(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_profiles(frame: &mut Frame, app: &App, cursor: usize) {
     let names = app.profile_names();
-    let area = centered(frame.area(), 50, names.len() as u16 + 2);
-    frame.render_widget(Clear, area);
-    let items: Vec<ListItem> = names.iter().map(|n| ListItem::new(n.clone())).collect();
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Profile (Enter to apply, Esc to cancel) "),
-        )
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    let mut state = ListState::default();
-    state.select(Some(cursor));
-    frame.render_stateful_widget(list, area, &mut state);
+    let wrap = Wrap { trim: false };
+    let items = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let line = Line::from(name.as_str());
+            if index == cursor {
+                line.reversed()
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>();
+    let body = Paragraph::new(Text::from(items)).wrap(wrap);
+    let Some((area, commands, lines)) = draw_modal(frame, "Profile", &body, "Enter / Esc".len())
+    else {
+        return;
+    };
+    let offset = if lines > area.height {
+        let width = area.width.max(1);
+        let selected_end: usize = names
+            .iter()
+            .take(cursor.saturating_add(1))
+            .map(|name| Paragraph::new(name.as_str()).wrap(wrap).line_count(width))
+            .sum();
+        u16::try_from(selected_end)
+            .unwrap_or(u16::MAX)
+            .saturating_sub(area.height)
+    } else {
+        0
+    };
+    frame.render_widget(body.scroll((offset, 0)), area);
+    let keys = if commands.width >= 34 {
+        "↑↓ select  Enter apply  Esc cancel"
+    } else if commands.width >= 23 {
+        "Enter apply  Esc cancel"
+    } else {
+        "Enter / Esc"
+    };
+    frame.render_widget(Paragraph::new(keys).bold(), commands);
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let [content, shortcuts] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(15)]).areas(area);
     let line = if app.mode == Mode::Filter {
         Line::from(vec![
             Span::styled("/", Style::default().fg(Color::Yellow)),
@@ -379,7 +469,7 @@ mod tests {
         )
     }
 
-    fn render(app: &App, width: u16, height: u16) -> String {
+    fn render(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| draw(f, app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
@@ -399,7 +489,7 @@ mod tests {
 
     #[test]
     fn draws_the_gpu_summary_and_the_process_table() {
-        let text = render(&app(1), 110, 20);
+        let text = render(&mut app(1), 110, 20);
         assert!(text.contains("GPU 0 Test GPU 0"));
         assert!(text.contains("10.0 GiB / 24.0 GiB"));
         assert!(text.contains("llama-server.exe"));
@@ -415,13 +505,13 @@ mod tests {
     fn selection_filter_and_status_are_visible() {
         let mut app = app(1);
         press(&mut app, KeyCode::Char(' '));
-        assert!(render(&app, 110, 20).contains("[x]"));
-        assert!(render(&app, 110, 20).contains("1 selected"));
+        assert!(render(&mut app, 110, 20).contains("[x]"));
+        assert!(render(&mut app, 110, 20).contains("1 selected"));
         press(&mut app, KeyCode::Char('/'));
         for c in "py".chars() {
             press(&mut app, KeyCode::Char(c));
         }
-        let text = render(&app, 110, 20);
+        let text = render(&mut app, 110, 20);
         assert!(text.contains("/py_"));
         assert!(text.contains("filter: py"));
         assert!(text.contains("python.exe"));
@@ -431,7 +521,7 @@ mod tests {
     #[test]
     fn several_gpus_show_tabs_and_a_gpu_column() {
         let mut app = app(2);
-        let text = render(&app, 110, 20);
+        let text = render(&mut app, 110, 20);
         assert!(text.contains("All GPUs"));
         assert!(text.contains("GPU 1 Test GPU 1"));
         assert!(
@@ -439,7 +529,7 @@ mod tests {
                 .any(|l| l.contains("other.exe") && l.contains('1'))
         );
         press(&mut app, KeyCode::Tab);
-        let text = render(&app, 110, 20);
+        let text = render(&mut app, 110, 20);
         assert!(text.contains("llama-server.exe"));
         assert!(!text.contains("other.exe"));
     }
@@ -448,7 +538,7 @@ mod tests {
     fn the_apps_view_lists_groups() {
         let mut app = app(1);
         press(&mut app, KeyCode::Char('g'));
-        let text = render(&app, 110, 20);
+        let text = render(&mut app, 110, 20);
         assert!(text.contains("APPLICATION"));
         assert!(text.contains("Applications (read-only) (4)"));
     }
@@ -457,24 +547,24 @@ mod tests {
     fn popups_show_the_plan_the_help_the_profiles_and_the_results() {
         let mut app = app(1);
         press(&mut app, KeyCode::Char('k'));
-        let text = render(&app, 110, 30);
+        let text = render(&mut app, 110, 30);
         assert!(text.contains("Confirm"));
         assert!(text.contains("llama-server.exe"));
-        assert!(text.contains("Press y to confirm"));
+        assert!(text.contains("y confirm"));
 
         let mut app = app_fresh();
         press(&mut app, KeyCode::Char('?'));
-        assert!(render(&app, 110, 30).contains("terminate the selection"));
+        assert!(render(&mut app, 110, 30).contains("terminate the selection"));
 
         let mut app = app_fresh();
         press(&mut app, KeyCode::Char('p'));
-        let text = render(&app, 110, 30);
+        let text = render(&mut app, 110, 30);
         assert!(text.contains("free-max"));
         assert!(text.contains("Profile"));
 
         let mut app = app_fresh();
         app.apply_results(&[], 0, Some(GIB));
-        let text = render(&app, 110, 30);
+        let text = render(&mut app, 110, 30);
         assert!(text.contains("Stopped 0 of 0"));
         assert!(text.contains("VRAM freed: 1.0 GiB"));
     }
@@ -496,7 +586,7 @@ mod tests {
             ram_bytes: GIB,
         };
         app.show_details(10, Some(details));
-        let text = render(&app, 100, 30);
+        let text = render(&mut app, 100, 30);
         assert!(text.contains("Process details"));
         assert!(text.contains("llama-server.exe"));
         assert!(
@@ -508,24 +598,156 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_height_counts_wrapped_lines() {
-        assert_eq!(wrapped_height("", 10), 0);
-        assert_eq!(wrapped_height("abc", 10), 1);
-        assert_eq!(wrapped_height("abcdefghijk", 10), 2);
-        assert_eq!(wrapped_height("a\n\nb", 10), 3);
+    fn help_details_and_profiles_use_the_common_modal_layout() {
+        let mut app = app(1);
+        press(&mut app, KeyCode::Char('?'));
+        assert_modal_layout(&mut app);
+        press(&mut app, KeyCode::Esc);
+        app.show_details(10, None);
+        assert_modal_layout(&mut app);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('p'));
+        assert_modal_layout(&mut app);
+    }
+
+    #[test]
+    fn small_terminals_can_scroll_help_and_details_independently() {
+        let mut app = app(1);
+        press(&mut app, KeyCode::Char('?'));
+        render(&mut app, 40, 12);
+        press(&mut app, KeyCode::End);
+        assert!(render(&mut app, 40, 12).contains("always refused."));
+        press(&mut app, KeyCode::Esc);
+        app.show_details(10, None);
+        assert_eq!(app.review.offset, 0);
+        render(&mut app, 40, 7);
+        press(&mut app, KeyCode::End);
+        assert!(app.review.offset > 0);
+        assert!(render(&mut app, 40, 7).contains("Esc close"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn profile_selection_and_controls_stay_visible_when_the_list_overflows() {
+        let mut app = app(1);
+        let profiles = &mut app.config.as_mut().unwrap().profiles;
+        for i in 0..20 {
+            profiles.insert(format!("profile-{i:02}"), vec![]);
+        }
+        press(&mut app, KeyCode::Char('p'));
+        for _ in 0..20 {
+            press(&mut app, KeyCode::Down);
+        }
+        let text = render(&mut app, 40, 8);
+        assert!(text.contains("profile-19"));
+        assert!(text.contains("Enter apply") && text.contains("Esc cancel"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Normal);
     }
 
     #[test]
     fn the_footer_shows_the_config_note_when_there_is_no_status() {
         let mut app = app(1);
         app.config_note = Some("no configuration file".to_string());
-        assert!(render(&app, 110, 20).contains("no configuration file"));
+        assert!(render(&mut app, 110, 20).contains("no configuration file"));
     }
 
     #[test]
     fn a_tiny_terminal_does_not_panic() {
-        let app = app(2);
-        let _ = render(&app, 20, 5);
-        let _ = render(&app, 1, 1);
+        let mut app = app(2);
+        let _ = render(&mut app, 20, 5);
+        let _ = render(&mut app, 1, 1);
+    }
+
+    #[test]
+    fn confirmation_is_centered_and_has_a_distinct_surface() {
+        let mut app = app(1);
+        press(&mut app, KeyCode::Char('k'));
+        assert_modal_layout(&mut app);
+    }
+
+    #[test]
+    fn result_is_centered_and_has_a_distinct_surface() {
+        let mut app = app(1);
+        app.mode = Mode::Results(format!("worker.exe: {}", "access denied ".repeat(10)));
+        assert_modal_layout(&mut app);
+    }
+
+    fn assert_modal_layout(app: &mut App) {
+        for width in [52, 80, 160] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let (left, top) = (0..24)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .find(|&pos| buffer[pos].symbol() == "╭")
+                .unwrap();
+            let right = (left..width)
+                .find(|&x| buffer[(x, top)].symbol() == "╮")
+                .unwrap();
+            assert!(left >= 2 && left.abs_diff(width - 1 - right) <= 1);
+            assert!(right - left < 88);
+            let inside = &buffer[(left + 1, top + 1)];
+            assert_ne!(inside.bg, buffer[(left - 1, top + 1)].bg);
+            assert_ne!(inside.fg, inside.bg);
+            assert_ne!(buffer[(left, top)].fg, inside.fg);
+        }
+    }
+
+    #[test]
+    fn long_plans_can_be_reviewed_to_the_last_target_after_resize() {
+        let mut app = app(1);
+        let template = app.inventory.processes[0].clone();
+        app.inventory.processes = (100..140)
+            .map(|pid| {
+                let mut p = template.clone();
+                p.pid = pid;
+                p.name = format!("worker-{pid}");
+                p
+            })
+            .collect();
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('k'));
+        let first = render(&mut app, 80, 24);
+        assert!(
+            first.contains("40 targets")
+                && first.contains("y confirm")
+                && first.contains("Esc cancel")
+        );
+        assert!(first.contains("worker-100") && !first.contains("worker-139"));
+        press(&mut app, KeyCode::PageDown);
+        assert!(app.review.offset > 0);
+        render(&mut app, 52, 12);
+        press(&mut app, KeyCode::End);
+        let last = render(&mut app, 52, 12);
+        assert!(
+            last.contains("worker-139")
+                && last.contains("40 targets")
+                && last.contains("Esc cancel")
+        );
+        render(&mut app, 12, 3);
+        press(&mut app, KeyCode::Char('y'));
+        assert!(matches!(app.mode, Mode::Confirm(_)));
+        press(&mut app, KeyCode::Home);
+        assert!(render(&mut app, 80, 24).contains("worker-100"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+    #[test]
+    fn every_individual_failure_is_readable_in_a_long_report() {
+        let mut app = app(1);
+        app.mode = Mode::Results(
+            (0..40)
+                .map(|n| format!("worker-{n}: denied"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let first = render(&mut app, 80, 24);
+        assert!(first.contains("worker-0: denied") && !first.contains("worker-39: denied"));
+        press(&mut app, KeyCode::End);
+        assert!(render(&mut app, 80, 24).contains("worker-39: denied"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Normal);
     }
 }

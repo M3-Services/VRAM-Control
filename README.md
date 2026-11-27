@@ -70,8 +70,10 @@ A scheduled cleanup does not need a dedicated feature: run
 | `?` | Help |
 | `q` / Esc | Quit |
 
-Protected processes are flagged and can never be terminated. Nothing is terminated without
-pressing `y` in the confirmation popup.
+Use the arrows, PageUp/PageDown or Home/End in the confirmation window to review every target.
+The target count and confirmation keys stay visible while scrolling. Press Y to execute or Esc to cancel.
+Use the same navigation keys to scroll through long result reports, help, and process details.
+In the profile picker, use Up/Down to select a profile, Enter to review it, or Esc to cancel.
 
 ## Administrator rights
 
